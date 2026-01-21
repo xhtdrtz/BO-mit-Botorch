@@ -18,19 +18,6 @@ import warnings
 import numpy as np
 import pandas as pd
 
-
-# BoFire
-try:
-    from bofire.data_models.domain.api import Domain
-    from bofire.data_models.features.api import ContinuousInput, ContinuousOutput
-    from bofire.data_models.objectives.api import MaximizeObjective, MinimizeObjective
-    from bofire.data_models.strategies.api import SoboStrategy
-    from bofire.strategies.api import map as bofire_map
-    BOFIRE_AVAILABLE = True
-except ImportError as e:
-    print(f"⚠️ BoFire-Fehler: {e}")
-    BOFIRE_AVAILABLE = False
-
 # Visualization
 from itertools import combinations
 import matplotlib.pyplot as plt
@@ -51,21 +38,14 @@ sheet_name = SHEET_NAME
 
 
 # ============================================
-# TOGGLE: BoFire vs BoTorch/Hybrid
+# BoTorch Backend
 # ============================================
-USE_BOTORCH_BACKEND = True  # ← zum Testen auf True setzen
-
-if USE_BOTORCH_BACKEND:
-    from botorch_backend import (
-        setup_botorch_model,
-        predict_botorch,
-        get_botorch_candidates,
-    )
-    print("🔬 Mode: Hybrid-GP (BoTorch/sklearn)")
-else:
-    print("🔬 Mode: BoFire (Original)")
-
-
+from botorch_pure import (
+    setup_botorch_model,
+    predict_botorch,
+    get_botorch_candidates,
+)
+print("✓ BoTorch Backend geladen")
 
 
 # ================= USER SETTINGS =================
@@ -102,37 +82,35 @@ def load_data(path, sheet_name=None):
     return df
 
 # ============================================================================
-# BOFIRE WRAPPER FUNCTIONS
+# BOTORCH WRAPPER FUNCTIONS
 # ============================================================================
 
-if USE_BOTORCH_BACKEND:
-    # Wrapper auf den Hybrid-Backend
+def setup_botorch_strategy(factor_cols, bounds, data_df, target_col, maximize=True):
+    """Wrapper um setup_botorch_model (liefert model_dict, domain=None)."""
+    model_dict = setup_botorch_model(
+        factor_cols=factor_cols,
+        bounds=bounds,
+        data_df=data_df,
+        target_col=target_col,
+        maximize=maximize,
+        device='cpu',
+    )
+    return model_dict, None  # domain wird im Skript nicht mehr genutzt
 
-    def setup_bofire_strategy(factor_cols, bounds, data_df, target_col, maximize=True):
-        """Wrapper: nutzt Hybrid-GP statt BoFire-Strategy."""
-        model_dict = setup_botorch_model(
-            factor_cols=factor_cols,
-            bounds=bounds,
-            data_df=data_df,
-            target_col=target_col,
-            maximize=maximize,
-            device='cpu',
-            )
-        # Zweiter Wert als Platzhalter, damit Unpacking passt
-        domain = None
-        return model_dict, domain
+def predict_botorch_wrapper(strategy, X_raw, factor_cols, bounds, x_scaler=None):
+    """Wrapper um predict_botorch aus botorch_pure."""
+    # strategy ist hier das model_dict
+    from botorch_pure import predict_botorch
+    return predict_botorch(strategy, X_raw)
 
-    def predict_bofire(strategy, X_raw, factor_cols, bounds, x_scaler=None):
-        """Wrapper: nutzt predict_botorch()."""
-        mu, sigma = predict_botorch(strategy, X_raw)
-        return mu, sigma
+def get_botorch_candidates_wrapper(strategy, factor_cols, bounds, n_candidates=3):
+    """Wrapper um get_botorch_candidates aus botorch_pure."""
+    # strategy ist hier das model_dict
+    from botorch_pure import get_botorch_candidates
+    return get_botorch_candidates(model_dict=strategy, n_candidates=n_candidates)
 
-    def get_bofire_candidates(strategy, factor_cols, bounds, n_candidates=3):
-        """Wrapper: nutzt get_botorch_candidates()."""
-        return get_botorch_candidates(
-            model_dict=strategy,
-            n_candidates=n_candidates,
-        )
+
+
     
     
 # ============================================================================
@@ -243,7 +221,7 @@ def find_model_optimum_with_fixed_param(strategy, factor_cols, bounds, df,
     
     # BoFire-Vorhersage
     print(Fore.CYAN + f"   Vorhersage an {GRID.shape[0]} Gitterpunkten...", end='', flush=True)
-    MU, SIGMA = predict_bofire(strategy, X_full, factor_cols, bounds)
+    MU, SIGMA = predict_botorch_wrapper(strategy, X_full, factor_cols, bounds)
     print(Fore.GREEN + " ✓")
     
     # Finde Maximum (ignoriere NaNs)
@@ -324,7 +302,7 @@ def compute_global_mu_range_fixed(strategy, selected_factors, selected_bounds,
                 if af not in selected_factors:
                     X_full[:, j] = np.median(df[af])
             
-            MU_slice, _ = predict_bofire(strategy, X_full, all_factors, all_bounds)
+            MU_slice, _ = predict_botorch_wrapper(strategy, X_full, all_factors, all_bounds)
             all_mu_values.extend(MU_slice)
     
     if len(all_mu_values) == 0 or np.all(np.isnan(all_mu_values)):
@@ -350,8 +328,9 @@ def compute_global_mu_range_fixed(strategy, selected_factors, selected_bounds,
 def visualize_3d_scientific_multipanel(factor_cols, bounds, strategy, df, target_col, OUTPUT_DIR):
     """
     Scientific publication style: 6x verschiedene 3D-Perspektiven in einem Figure.
-    Zeigt das Modell von verschiedenen Blickwinkeln für publikationsreife Visualisierung.
+    ✨ FIX für 4+ Faktoren: Erste 3 visualisieren, Rest auf Median
     """
+    
     if len(factor_cols) < 3:
         return
     
@@ -362,20 +341,33 @@ def visualize_3d_scientific_multipanel(factor_cols, bounds, strategy, df, target
         N_grid = 12
         g_axes = [np.linspace(bounds[i][0], bounds[i][1], N_grid) for i in range(3)]
         
-        # Erzeuge vollständiges 3D-Gitter
+        # Erzeuge 3D-Gitter für ERSTE 3 Faktoren
         X1, X2, X3 = np.meshgrid(g_axes[0], g_axes[1], g_axes[2], indexing='ij')
-        points = np.c_[X1.ravel(), X2.ravel(), X3.ravel()]
+        points_3d = np.c_[X1.ravel(), X2.ravel(), X3.ravel()]  # (N_grid^3, 3)
         
-        MU_flat, _ = predict_bofire(strategy, points, factor_cols, bounds)
+        # ✨ KRITISCH: Erweitere zu VOLLER X-Matrix
+        X_full = np.zeros((points_3d.shape[0], len(factor_cols)))
+        
+        # Erste 3 Spalten aus dem Gitter
+        X_full[:, 0] = points_3d[:, 0]
+        X_full[:, 1] = points_3d[:, 1]
+        X_full[:, 2] = points_3d[:, 2]
+        
+        # Übrige Faktoren (4+) auf Median setzen
+        for idx in range(3, len(factor_cols)):
+            X_full[:, idx] = np.median(df[factor_cols[idx]])
+        
+        # Vorhersage mit KOMPLETTER Matrix
+        MU_flat, _ = predict_botorch_wrapper(strategy, X_full, factor_cols, bounds)
         
         # 6 verschiedene Kamera-Perspektiven
         camera_positions = [
-            dict(x=2, y=2, z=1.5),      # Front-right-top
-            dict(x=-2, y=2, z=1.5),     # Front-left-top
-            dict(x=2, y=-2, z=1.5),     # Back-right-top
-            dict(x=-2, y=-2, z=1.5),    # Back-left-top
-            dict(x=0, y=0, z=2.5),      # Top view
-            dict(x=1.5, y=1.5, z=0.5),  # Bottom-angle view
+            dict(x=2, y=2, z=1.5),
+            dict(x=-2, y=2, z=1.5),
+            dict(x=2, y=-2, z=1.5),
+            dict(x=-2, y=-2, z=1.5),
+            dict(x=0, y=0, z=2.5),
+            dict(x=1.5, y=1.5, z=0.5),
         ]
         
         camera_titles = [
@@ -429,7 +421,7 @@ def visualize_3d_scientific_multipanel(factor_cols, bounds, strategy, df, target
                 row=row, col=col
             )
             
-            # Messdaten als größere Punkte
+            # Messdaten als größere Punkte (nur erste 3 Faktoren anzeigen)
             fig.add_trace(
                 go.Scatter3d(
                     x=df[factor_cols[0]],
@@ -447,9 +439,9 @@ def visualize_3d_scientific_multipanel(factor_cols, bounds, strategy, df, target
                     name='Measured Data',
                     showlegend=(idx == 0),
                     hovertemplate=f'{factor_cols[0]}: %{{x:.2f}}<br>' +
-                                  f'{factor_cols[1]}: %{{y:.2f}}<br>' +
-                                  f'{factor_cols[2]}: %{{z:.2f}}<br>' +
-                                  f'{target_col}: %{{marker.color:.2f}}'
+                                 f'{factor_cols[1]}: %{{y:.2f}}<br>' +
+                                 f'{factor_cols[2]}: %{{z:.2f}}<br>' +
+                                 f'{target_col}: %{{marker.color:.2f}}'
                 ),
                 row=row, col=col
             )
@@ -482,6 +474,8 @@ def visualize_3d_scientific_multipanel(factor_cols, bounds, strategy, df, target
         
     except Exception as e:
         print(Fore.YELLOW + f" ⚠ Fehler bei Multi-Panel: {e}")
+
+
 
 
 def visualize_3d_optimization_landscape_universal(factor_cols, bounds, strategy,
@@ -517,7 +511,7 @@ def visualize_3d_optimization_landscape_universal(factor_cols, bounds, strategy,
                     X_full[:, dim] = np.median(df[factor_cols[dim]])
             
             # BoFire-Vorhersage
-            MU_full, _ = predict_bofire(strategy, X_full, factor_cols, bounds)
+            MU_full, _ = predict_botorch_wrapper(strategy, X_full, factor_cols, bounds)
             
             # Plotly Isosurface
             fig = go.Figure()
@@ -627,7 +621,7 @@ def visualize_3d_contour_panels_separate(
             X_slice[:, dim_j] = XJ.ravel()
             X_slice[:, fixed_idx] = slice_val
 
-            MU_slice, _ = predict_bofire(strategy, X_slice, factor_cols, bounds)
+            MU_slice, _ = predict_botorch_wrapper(strategy, X_slice, factor_cols, bounds)
             MU_grid = MU_slice.reshape(XI.shape)
 
             fig, ax = plt.subplots(figsize=(8, 7))
@@ -703,7 +697,7 @@ def visualize_3d_contour_panels_individual_new(factor_cols, bounds, strategy, df
             X_slice[:, dim_j] = XJ.ravel()
             X_slice[:, fixed_idx] = slice_val
 
-            MU_slice, _ = predict_bofire(strategy, X_slice, factor_cols, bounds)
+            MU_slice, _ = predict_botorch_wrapper(strategy, X_slice, factor_cols, bounds)
             MU_grid = MU_slice.reshape(XI.shape)
 
             fig, ax = plt.subplots(figsize=(8, 7))
@@ -791,7 +785,7 @@ def visualize_3d_contour_panels_unified_colorbar(
                 X_slice[:, dim_j] = XJ.ravel()
                 X_slice[:, fixed_idx] = slice_val
                 
-                MU_slice, _ = predict_bofire(strategy, X_slice, factor_cols, bounds)
+                MU_slice, _ = predict_botorch_wrapper(strategy, X_slice, factor_cols, bounds)
                 all_mu_values.extend(MU_slice)
         
         global_min = float(np.nanmin(all_mu_values))
@@ -825,7 +819,7 @@ def visualize_3d_contour_panels_unified_colorbar(
             X_slice[:, dim_j] = XJ.ravel()
             X_slice[:, fixed_idx] = slice_val
             
-            MU_slice, _ = predict_bofire(strategy, X_slice, factor_cols, bounds)
+            MU_slice, _ = predict_botorch_wrapper(strategy, X_slice, factor_cols, bounds)
             MU_grid = MU_slice.reshape(XI.shape)
             
             # Contour mit GLOBALEN Limits
@@ -907,8 +901,10 @@ def visualize_3d_contour_panels_all_combinations(factor_cols, bounds, strategy, 
         
         # Globale Min/Max für diese Kombination
         global_min, global_max = compute_global_mu_range_fixed(
-            selected_factors, selected_bounds, strategy, df, target_col
+            strategy, selected_factors, selected_bounds, df, target_col,
+            factor_cols, bounds  
         )
+
         
         # 3x3 Figure mit EINHEITLICHER Colorbar
         visualize_3d_contour_panels_unified_colorbar(
@@ -962,7 +958,7 @@ def visualize_3d_contour_panels_individual_for_combination(factor_cols, bounds, 
                 X_slice[:, dim_j] = XJ.ravel()
                 X_slice[:, fixed_idx] = slice_val
 
-                MU_slice, _ = predict_bofire(strategy, X_slice, factor_cols, bounds)
+                MU_slice, _ = predict_botorch_wrapper(strategy, X_slice, factor_cols, bounds)
                 MU_grid = MU_slice.reshape(XI.shape)
 
                 fig, ax = plt.subplots(figsize=(8, 7))
@@ -1065,7 +1061,7 @@ def visualize_3d_contour_panels_fixed_slices(factor_cols, bounds, strategy, df, 
                 if idx not in [dim_i, dim_j, fixed_idx]:
                     X_full[:, idx] = np.median(df[factor_cols[idx]])
             
-            MU_slice, _ = predict_bofire(strategy, X_full, factor_cols, bounds)
+            MU_slice, _ = predict_botorch_wrapper(strategy, X_full, factor_cols, bounds)
             all_mu_values.extend(MU_slice)
     
     if len(all_mu_values) == 0 or np.all(np.isnan(all_mu_values)):
@@ -1111,7 +1107,7 @@ def visualize_3d_contour_panels_fixed_slices(factor_cols, bounds, strategy, df, 
                 if idx not in [dim_i, dim_j, fixed_idx]:
                     X_full[:, idx] = np.median(df[factor_cols[idx]])
             
-            MU_slice, _ = predict_bofire(strategy, X_full, factor_cols, bounds)
+            MU_slice, _ = predict_botorch_wrapper(strategy, X_full, factor_cols, bounds)
             MU_grid = MU_slice.reshape(XI.shape)
             
             # Contour mit GLOBALEN Limits
@@ -1175,7 +1171,7 @@ def visualize_bo(config_path='config.py', factor_cols=None, target_col='Target',
     
     start_time = time.time()
     
-    print(Fore.CYAN + "🚀 Starte BoFire-BO-Analyse...\n")
+    print(Fore.CYAN + "🚀 Starte BoTorch-BO-Analyse...\n")
     
     # ========================================================================
     # DATA LOADING & PREPARATION
@@ -1227,48 +1223,49 @@ def visualize_bo(config_path='config.py', factor_cols=None, target_col='Target',
     # BOFIRE SETUP & TRAINING
     # ========================================================================
     
-    print(Fore.CYAN + "\n=== BOFIRE MODELL TRAINING ===")
-    strategy, domain = setup_bofire_strategy(factor_cols, bounds, df, target_col, maximize=True)
+    print(Fore.CYAN + "\n=== BOTORCH MODELL TRAINING ===")
+    strategy, domain = setup_botorch_strategy(factor_cols, bounds, df, target_col, maximize=True)
     
     # ========================================================================
-    # GENERATE NEXT CANDIDATES
+    # BO-KANDIDATEN-AUSWAHL
     # ========================================================================
-    
+
     print(Fore.CYAN + "\n=== BO-KANDIDATEN-AUSWAHL ===")
-    next_df = pd.DataFrame(columns=factor_cols + [f'pred_{target_col}', 'pred_sigma'])
-    
+
+    next_df = pd.DataFrame(columns=factor_cols + [f"pred_{target_col}", "pred_sigma"])
+
     try:
-        next_df = get_bofire_candidates(strategy, factor_cols, bounds, n_candidates=3)
-        
-        # GP-Vorhersagen hinzufügen
+        # 1) Kandidaten generieren
+        next_df = get_botorch_candidates_wrapper(strategy, factor_cols, bounds, n_candidates=3)
+    
+        # 2) Vorhersagen für Kandidaten berechnen
         pred_vals = []
         for _, row in next_df.iterrows():
             x_point = row[factor_cols].values.reshape(1, -1)
-            mu_pt, sig_pt = predict_bofire(strategy, x_point, factor_cols, bounds)
+            mu_pt, sig_pt = predict_botorch_wrapper(strategy, x_point, factor_cols, bounds)
             pred_vals.append((float(mu_pt[0]), float(sig_pt[0])))
-        
+    
+        # 3) Spalten hinzufügen
         next_df[f'pred_{target_col}'] = [round(v[0], 3) for v in pred_vals]
         next_df['pred_sigma'] = [round(v[1], 3) for v in pred_vals]
-        
-        print(Fore.GREEN + f"\n✓ {len(next_df)} Kandidaten mit Vorhersagen")
+    
+        print(Fore.GREEN + f"✓ {len(next_df)} Kandidaten mit Vorhersagen")
     
     except Exception as e:
         print(Fore.RED + f"❌ Fehler: {e}")
-    
-    # Speichern
-    next_df.to_csv(OUTPUT_DIR / 'bo_next_measurements.csv', index=False)
-    next_df.to_excel(OUTPUT_DIR / 'bo_next_3_measurements.xlsx', index=False)
-    
-    # Ausgabe
+        import traceback
+        traceback.print_exc()
+
+    # Ausgabe der Kandidaten
     rows_next = []
     for n, (_, row) in enumerate(next_df.iterrows(), 1):
         rows_next.append([n] + [round(row[col], 4) for col in factor_cols] +
-                        [round(row[f'pred_{target_col}'], 3), round(row['pred_sigma'], 3)])
-    
+                         [round(row[f'pred_{target_col}'], 3), round(row['pred_sigma'], 3)])
+
     print(Fore.GREEN + "\n=== NÄCHSTE 3 BO-MESSPUNKTE ===")
     if rows_next:
-        print(tabulate(rows_next, headers=["#"] + factor_cols + [f"pred_{target_col}", "sigma"],
-                      tablefmt="fancy_grid"))
+        print(tabulate(rows_next, headers=['#'] + factor_cols + [f'pred_{target_col}', 'sigma'], tablefmt='fancy_grid'))
+
     
     # Für 3D-Visualisierungen
     top_conditions = []
@@ -1288,9 +1285,30 @@ def visualize_bo(config_path='config.py', factor_cols=None, target_col='Target',
     
     print(Fore.YELLOW + "\n=== MODELLGÜTE (STATISTIK) ===")
     
+
     # Vorhersagen auf Trainingsdaten
-    mu_train, sig_train = predict_bofire(strategy, df[factor_cols].values, factor_cols, bounds)
+    mu_train, sig_train = predict_botorch_wrapper(strategy, df[factor_cols].values, factor_cols, bounds)
     y = df[target_col].values.astype(float)
+    
+    
+    print("\n--- Trainingsdaten Statistik ---")
+    print("Y_mean:", strategy['Y_mean'].item())
+    print("Y_std:", strategy['Y_std'].item())
+    print("Bounds:", strategy['bounds'])
+    print("Factor Cols:", strategy['factor_cols'])
+    
+    from sklearn.metrics import r2_score
+    
+    from scipy.stats import spearmanr
+    print("Spearman:", spearmanr(y, mu_train))
+
+
+    print("Var(y):       ", np.nanvar(y))
+    print("Var(mu_train):", np.nanvar(mu_train))
+    print("Corr(y, mu):  ", np.corrcoef(y, mu_train)[0, 1])
+    
+    print("Sklearn R²:   ", r2_score(y, mu_train))
+
     
     # R²
     ss_res = np.nansum((y - mu_train)**2)
@@ -1422,7 +1440,7 @@ def visualize_bo(config_path='config.py', factor_cols=None, target_col='Target',
         grid = np.linspace(bounds[dim][0], bounds[dim][1], 150)
         Xn = np.tile(fixed, (grid.size, 1))
         Xn[:, dim] = grid
-        mu, sig = predict_bofire(strategy, Xn, factor_cols, bounds)
+        mu, sig = predict_botorch_wrapper(strategy, Xn, factor_cols, bounds)
         
         plt.figure(figsize=(6, 4))
         plt.plot(grid, mu, label='BoFire Mean')
@@ -1448,7 +1466,7 @@ def visualize_bo(config_path='config.py', factor_cols=None, target_col='Target',
             X2 = np.zeros((XI.size, 2))
             X2[:, 0] = XI.ravel()
             X2[:, 1] = XJ.ravel()
-            MU_flat, SIG_flat = predict_bofire(strategy, X2, factor_cols, bounds)
+            MU_flat, SIG_flat = predict_botorch_wrapper(strategy, X2, factor_cols, bounds)
         else:
             others = [k for k in range(len(factor_cols)) if k not in (i, j)]
             X_full = np.zeros((XI.size, len(factor_cols)))
@@ -1456,7 +1474,7 @@ def visualize_bo(config_path='config.py', factor_cols=None, target_col='Target',
             X_full[:, j] = XJ.ravel()
             for k in others:
                 X_full[:, k] = np.median(df[factor_cols[k]])
-            MU_flat, SIG_flat = predict_bofire(strategy, X_full, factor_cols, bounds)
+            MU_flat, SIG_flat = predict_botorch_wrapper(strategy, X_full, factor_cols, bounds)
         
         MU_grid = MU_flat.reshape(XI.shape)
         SIG_grid = SIG_flat.reshape(XI.shape)
@@ -1554,7 +1572,9 @@ def visualize_bo(config_path='config.py', factor_cols=None, target_col='Target',
             # Genau 3 Faktoren → direkt 3x3 Panels generieren
             print(Fore.CYAN + "\n → 3D Contour Panels (3 Faktoren)...")
         
-            global_min, global_max = compute_global_mu_range_fixed(factor_cols, bounds, strategy, df, target_col)
+            global_min, global_max = compute_global_mu_range_fixed(
+                strategy, factor_cols, bounds, df, target_col, factor_cols, bounds
+                )
         
             # Version 1: Einheitliche Colorbar
             visualize_3d_contour_panels_unified_colorbar(
